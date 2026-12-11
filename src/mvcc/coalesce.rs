@@ -62,13 +62,23 @@ impl Coalesce {
     ///
     /// # Coalescing Rules
     ///
-    /// 1. **Different keys**: Always keep both entries
-    /// 2. **Same key, `gr > min_seq`**: Keep both (snapshots may see the smaller entry)  
-    /// 3. **Same key, `gr <= min_seq`**: Keep only greater entry (no snapshot can see either)
+    /// 1. **Same tombstone**: Keep one entry
+    /// 2. **Different keys**: Always keep both entries
+    /// 3. **Same key, `gr > min_seq`**: Keep both (snapshots may see the smaller entry)
+    /// 4. **Same key, `gr <= min_seq`**: Keep only greater entry (no snapshot can see either)
+    ///
+    /// Two tables may hold the same tombstone. A tombstone takes the current
+    /// sequence instead of allocating a new one, so deleting a key that is
+    /// already a tombstone, before any write allocates a sequence, writes the
+    /// same tombstone again. Both entries are then the same record, and
+    /// keeping one changes no snapshot's view.
+    /// [`by_key_seq()`](crate::util::by_key_seq) accepts such a pair for the
+    /// same reason.
     ///
     /// # Panics
     ///
-    /// Panics if `entry1` does not come before `entry2` in sort order.
+    /// Panics if `entry1` comes after `entry2` in sort order, or if both are
+    /// the same normal record: each normal record has its own sequence.
     #[allow(clippy::type_complexity)]
     pub fn coalesce<K, V>(
         &self,
@@ -81,6 +91,15 @@ impl Coalesce {
     {
         let k1 = &ent1.0;
         let k2 = &ent2.0;
+
+        if k1 == k2 {
+            assert!(
+                k1.1 .0.is_tombstone(),
+                "entry1 and entry2 are the same normal record: {:?}",
+                k1
+            );
+            return Ok(ent1);
+        }
 
         // Entries must be in sorted order for merge algorithms to work correctly
         assert!(
@@ -194,5 +213,40 @@ mod tests {
         let gr = ent("k", 10, Some("v1"));
         let sm = ent("k", 5, Some("v2"));
         assert_eq!(coalesce.coalesce(gr, sm), Ok(gr));
+    }
+
+    /// The same tombstone from two tables coalesces into one entry, whether
+    /// or not an active snapshot can see it.
+    #[test]
+    fn test_coalesce_same_tombstone() {
+        for min_seq in [0, 9, 10, 20] {
+            let coalesce = Coalesce {
+                min_snapshot_seq: InternalSeq::new(min_seq),
+            };
+            let e1 = ent("k", 10, None);
+            let e2 = ent("k", 10, None);
+            assert_eq!(coalesce.coalesce(e1, e2), Ok(e1), "min_seq: {}", min_seq);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "entry1 and entry2 are the same normal record")]
+    fn test_coalesce_same_normal_record_panics() {
+        let coalesce = Coalesce {
+            min_snapshot_seq: InternalSeq::new(20),
+        };
+        let e = ent("k", 10, Some("v"));
+        let _ = coalesce.coalesce(e, e);
+    }
+
+    #[test]
+    #[should_panic(expected = "entry1 must come before entry2 in sort order")]
+    fn test_coalesce_unsorted_entries_panic() {
+        let coalesce = Coalesce {
+            min_snapshot_seq: InternalSeq::new(20),
+        };
+        let gr = ent("k", 10, None);
+        let sm = ent("k", 5, Some("v"));
+        let _ = coalesce.coalesce(sm, gr);
     }
 }

@@ -33,6 +33,7 @@ where
     ///
     /// Records with same key are coalesced when older versions are invisible to all snapshots.
     /// A record at sequence `seq` is removed if `min_seq >= seq` and a newer version exists.
+    /// A tombstone that both tables hold is kept once.
     ///
     /// `compact()` differs from `apply()`: removes older versions when invisible to snapshots.
     /// `apply()` is for fast writes, `compact()` is for compaction.
@@ -256,5 +257,27 @@ mod tests {
         assert_eq!(actual, expected);
         // last_seq should be max(50, 40) = 50 (tombstone can be highest)
         assert_eq!(merged.last_seq, SeqMarked::new_tombstone(50));
+    }
+
+    /// A tombstone takes the current sequence, so deleting a key that is
+    /// already a tombstone can write the same entry into another table.
+    #[test]
+    fn test_compact_same_tombstone_in_both_tables() {
+        let older = table_from_entries(vec![(k_tomb("k", 5), None), (k("k", 3), Some(s("v")))]);
+        let newer = table_from_entries(vec![(k_tomb("k", 5), None)]);
+
+        for (a, b) in [(&newer, &older), (&older, &newer)] {
+            // No snapshot reads the older version: only one tombstone is left.
+            let merged = a.compact(b, InternalSeq::new(u64::MAX));
+            assert_eq!(collect_inner(&merged), vec![(k_tomb("k", 5), None)]);
+            assert_eq!(merged.last_seq, SeqMarked::new_tombstone(5));
+
+            // A snapshot may read the older version: keep it, and one tombstone.
+            let merged = a.compact(b, InternalSeq::new(1));
+            assert_eq!(collect_inner(&merged), vec![
+                (k_tomb("k", 5), None),
+                (k("k", 3), Some(s("v"))),
+            ]);
+        }
     }
 }
