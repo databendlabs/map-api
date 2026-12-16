@@ -35,7 +35,11 @@ where K: MapKey
     ///
     /// Returns a tuple of (old_value, new_value) where:
     /// - `old_value` is the previous value (or `SeqMarked::new_not_found()` if key didn't exist)
-    /// - `new_value` is the newly set value (or `SeqMarked::new_tombstone()` if deleted)
+    /// - `new_value` is the newly set value, or, for a delete, the tombstone the key ends up with
+    ///
+    /// Deleting a key whose current value is already a tombstone writes nothing, and returns that
+    /// tombstone as both values. This includes a key that was never written, whose value is
+    /// `SeqMarked::new_not_found()`, the tombstone with seq 0.
     ///
     /// This is useful for atomic get-then-set operations.
     async fn fetch_and_set(
@@ -44,8 +48,16 @@ where K: MapKey
         value: Option<K::V>,
     ) -> Result<(SeqMarked<K::V>, SeqMarked<K::V>), io::Error> {
         let old_value = self.get(key.clone()).await?;
-        if old_value.is_not_found() && value.is_none() {
-            return Ok((old_value, SeqMarked::new_tombstone(0)));
+
+        // The key is already deleted, so a second tombstone would only add a redundant entry.
+        //
+        // Where a tombstone takes the current seq instead of allocating one, as `View` does by
+        // default, the second tombstone also equals the first when no write allocated a seq in
+        // between: deleting `k` twice writes `(k, tombstone(5))` twice. A writer that freezes its
+        // writable level between the two deletes then holds this entry in two levels, and
+        // `Table::compact()` panicked on such a pair before 0.5.1.
+        if old_value.is_tombstone() && value.is_none() {
+            return Ok((old_value.clone(), old_value));
         }
 
         let order_key = self.set(key, value.clone());
@@ -310,5 +322,23 @@ mod tests {
 
         // Verify no entry was created in the mock data
         assert!(!view.data.contains_key(&key("nonexistent_key")));
+    }
+
+    #[tokio::test]
+    async fn test_view_set_fetch_and_set_delete_tombstone() {
+        let mut view = MockView::new();
+        view.data
+            .insert(key("deleted_key"), SeqMarked::new_tombstone(1));
+
+        // Delete a key whose latest value is already a tombstone
+        let (old_value, new_value) = view.fetch_and_set(key("deleted_key"), None).await.unwrap();
+
+        // Should return the existing tombstone as both values
+        assert_eq!(old_value, SeqMarked::new_tombstone(1));
+        assert_eq!(new_value, SeqMarked::new_tombstone(1));
+
+        // Verify `set()` was not called: it would store `tombstone(2)`
+        let current_value = view.get(key("deleted_key")).await.unwrap();
+        assert_eq!(current_value, SeqMarked::new_tombstone(1));
     }
 }

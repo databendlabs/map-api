@@ -174,6 +174,12 @@ where
         Ok(results)
     }
 
+    /// Fetch the current value of `key` and stage `value`, allocating a new sequence for a normal
+    /// value.
+    ///
+    /// Returns the old and the new value as [`ViewSet::fetch_and_set`] does: deleting a key whose
+    /// current value is already a tombstone stages nothing, and returns that tombstone as both
+    /// values.
     pub async fn fetch_and_set(
         &mut self,
         key: K,
@@ -184,6 +190,9 @@ where
     }
 
     /// Fetch and stage a change without allocating a new sequence for normal values.
+    ///
+    /// A delete of a key whose current value is already a tombstone stages nothing, as in
+    /// [`fetch_and_set`](Self::fetch_and_set).
     pub async fn fetch_and_set_without_seq_increment(
         &mut self,
         key: K,
@@ -200,8 +209,12 @@ where
         increase_seq: bool,
     ) -> Result<(SeqMarked<K::V>, SeqMarked<K::V>), io::Error> {
         let old_value = self.get(key.clone()).await?;
-        if old_value.is_not_found() && value.is_none() {
-            return Ok((old_value, SeqMarked::new_tombstone(0)));
+
+        // A delete of a deleted key, or of a key never written, stages nothing. A tombstone takes
+        // the current seq unless `increase_seq_for_tombstone` is set, so a second one would equal
+        // the first when no write allocated a seq in between. See `ViewSet::fetch_and_set()`.
+        if old_value.is_tombstone() && value.is_none() {
+            return Ok((old_value.clone(), old_value));
         }
 
         let order_key = if increase_seq {
@@ -388,6 +401,35 @@ mod tests {
         assert_eq!(old_value, SeqMarked::new_not_found());
         assert_eq!(new_value, SeqMarked::new_tombstone(0));
         assert!(view.changes.inner.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_delete_tombstone_does_not_stage_tombstone() {
+        let mut table = Table::new();
+        table.insert(key("base"), 1, value("base-value")).unwrap();
+        table.insert_tombstone(key("deleted"), 2).unwrap();
+        let mut view = View::new(Snapshot::new(InternalSeq::new(2), table));
+
+        // The tombstone is in the snapshot.
+        let (old_value, new_value) = view.fetch_and_set(key("deleted"), None).await.unwrap();
+        assert_eq!(old_value, SeqMarked::new_tombstone(2));
+        assert_eq!(new_value, SeqMarked::new_tombstone(2));
+        assert!(view.changes.inner.is_empty());
+
+        // The tombstone is staged. With seq increment, a second staged tombstone
+        // would take seq 4.
+        let mut view = view.with_tombstone_seq_increment(true);
+        view.set(key("base"), None);
+        assert_eq!(view.last_seq, InternalSeq::new(3));
+
+        let (old_value, new_value) = view.fetch_and_set(key("base"), None).await.unwrap();
+        assert_eq!(old_value, SeqMarked::new_tombstone(3));
+        assert_eq!(new_value, SeqMarked::new_tombstone(3));
+        assert_eq!(view.last_seq, InternalSeq::new(3));
+        assert_eq!(
+            view.changes.get(key("base"), 4),
+            SeqMarked::new_tombstone(3)
+        );
     }
 
     #[tokio::test]
